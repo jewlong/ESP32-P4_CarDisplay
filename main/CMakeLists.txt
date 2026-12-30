@@ -1,0 +1,33 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "bsp_display.c"
+        "csi_camera.c"
+        "ov02c10/ov02c10.c"
+        "sd_recorder.c"
+        "video_pipeline.c"
+        "vehicle_hooks.c"
+    INCLUDE_DIRS
+        "."
+        "ov02c10"
+    REQUIRES
+        esp_cam_sensor
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_jpeg
+        esp_driver_ppa
+        esp_driver_ledc
+        esp_driver_sdmmc
+        esp_lcd
+        esp_mm
+        esp_psram
+        esp_timer
+        esp_video
+        fatfs
+        sdmmc
+        usb
+        usb_host_uvc
+        esp_lcd_jd9165
+)
+
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-u ov02c10_detect")
