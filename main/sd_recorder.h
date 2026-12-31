@@ -34,6 +34,25 @@ esp_err_t sd_recorder_start(void);
 bool sd_recorder_is_recording(void);
 
 /**
+ * @brief Pause or resume dual-camera SD loop recording (used during Navigation Mode).
+ *        When pausing, blocks until any in-flight HW JPEG encode completes, drains queued
+ *        frames back to the free pool, and flushes/closes open AVI segments so both the
+ *        HW JPEG engine and SDMMC controller are completely idle.
+ *
+ * @param paused   true to pause recording, false to resume
+ * @param wait_ms  Maximum wait time in ms for SD writer to acknowledge pause (0 = no wait)
+ * @return ESP_OK on success, ESP_ERR_TIMEOUT if SD writer did not pause within wait_ms
+ */
+esp_err_t sd_recorder_set_paused(bool paused, uint32_t wait_ms);
+
+/**
+ * @brief Enable or disable background Slot 0 SD remount retries.
+ *        Must be set false before initializing ESP-Hosted SDIO on Slot 1 so Slot 0
+ *        never re-initializes or tears down the shared SDMMC host controller.
+ */
+void sd_recorder_set_remount_allowed(bool allowed);
+
+/**
  * @brief Non-blocking submission of a compressed USB UVC MJPEG frame to the SD recorder.
  *        Drops frame immediately if SD writer queue is full (never blocks live display).
  */

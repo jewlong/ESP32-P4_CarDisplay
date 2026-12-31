@@ -10,10 +10,12 @@ extern "C" {
 #endif
 
 typedef enum {
-    VIDEO_VIEW_USB_ONLY = 0,     /* Full-screen 1024x600 USB UVC camera */
-    VIDEO_VIEW_SIDE_BY_SIDE = 1, /* Left 512x600 USB UVC + Right 512x600 Front MIPI-CSI */
-    VIDEO_VIEW_FRONT_ONLY = 2,   /* Full-screen 1024x600 Front MIPI-CSI camera */
-    VIDEO_VIEW_MODE_COUNT = 3,
+    VIDEO_VIEW_USB_ONLY = 0,         /* Full-screen 1024x600 USB UVC camera */
+    VIDEO_VIEW_SIDE_BY_SIDE = 1,     /* Left 512x600 USB UVC + Right 512x600 Front MIPI-CSI */
+    VIDEO_VIEW_FRONT_ONLY = 2,       /* Full-screen 1024x600 Front MIPI-CSI camera */
+    VIDEO_VIEW_CAMERA_MODE_COUNT = 3,/* Number of camera-only view modes */
+    VIDEO_VIEW_NAV_MAP = 3,          /* Full-screen 1024x600 Wi-Fi MJPEG Navigation Map */
+    VIDEO_VIEW_MODE_COUNT = 4,
 } video_view_mode_t;
 
 typedef struct {
@@ -37,12 +39,22 @@ typedef struct {
 esp_err_t video_pipeline_start(const video_pipeline_config_t *cfg);
 
 /**
- * @brief Thread-safe runtime view mode control (USB Only / Side-by-Side / Front Only).
+ * @brief Thread-safe runtime view mode control (Camera views and mutually exclusive Nav Map).
  */
 void video_pipeline_set_view_mode(video_view_mode_t mode);
 video_view_mode_t video_pipeline_cycle_view_mode(int delta);
 video_view_mode_t video_pipeline_get_view_mode(void);
 const char *video_pipeline_view_mode_name(video_view_mode_t mode);
+
+/**
+ * @brief Thread-safe idempotent Navigation Mode enter/exit and toggle.
+ *        Handles deterministic arbitration (pause/resume SD recorder & nav stream, send CANCEL).
+ */
+video_view_mode_t video_pipeline_set_nav_mode(bool enable);
+video_view_mode_t video_pipeline_toggle_nav_mode(void);
+bool video_pipeline_is_nav_mode(void);
+void video_pipeline_set_nav_available(bool available);
+void video_pipeline_notify_nav_frame(void);
 
 /**
  * @brief Thread-safe runtime update of PPA SRM horizontal ROI offset.

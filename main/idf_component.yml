@@ -3,3 +3,5 @@ dependencies:
   espressif/usb_host_uvc: "^2.0.0"
   espressif/esp_lcd_jd9165: "*"
   espressif/esp_video: "*"
+  espressif/esp_wifi_remote: "*"
+  espressif/esp_hosted: "*"

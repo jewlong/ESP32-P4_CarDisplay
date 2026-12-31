@@ -310,6 +310,9 @@ static rec_slot_t s_slots[SD_REC_POOL_SLOTS];
 static QueueHandle_t s_free_queue = NULL;
 static QueueHandle_t s_write_queue = NULL;
 static jpeg_encoder_handle_t s_jpeg_enc = NULL;
+static SemaphoreHandle_t s_submit_mutex = NULL;
+static SemaphoreHandle_t s_pause_ack_sem = NULL;
+static SemaphoreHandle_t s_resume_sem = NULL;
 
 static sdmmc_card_t *s_sd_card = NULL;
 static sd_pwr_ctrl_handle_t s_pwr_ctrl = NULL;
@@ -317,6 +320,8 @@ static avi_writer_t s_writers[REC_CAM_COUNT];
 
 static atomic_bool s_sd_mounted = false;
 static atomic_bool s_recording = false;
+static atomic_bool s_paused = false;
+static atomic_bool s_allow_remount = true;
 static atomic_uint_fast32_t s_written_frames[REC_CAM_COUNT] = {0, 0};
 static atomic_uint_fast32_t s_dropped_frames[REC_CAM_COUNT] = {0, 0};
 static atomic_uint_fast32_t s_segment_seq = 0;
@@ -503,6 +508,9 @@ static esp_err_t mount_sdcard(void)
         host.slot = SDMMC_HOST_SLOT_0;
         host.max_freq_khz = freqs_khz[i];
         host.pwr_ctrl_handle = s_pwr_ctrl;
+        /* Deinit ONLY Slot 0 on unmount/failure so Slot 1 (ESP-Hosted Wi-Fi) is never torn down */
+        host.flags |= SDMMC_HOST_FLAG_DEINIT_ARG;
+        host.deinit_p = &sdmmc_host_deinit_slot;
 
         err = esp_vfs_fat_sdmmc_mount(SD_REC_MOUNT_POINT, &host, &slot_cfg, &mount_cfg, &s_sd_card);
         if (err == ESP_OK) {
@@ -537,17 +545,27 @@ static esp_err_t mount_sdcard(void)
     return ESP_OK;
 }
 
-static void unmount_sdcard(int64_t now_us)
+static void unmount_sdcard(int64_t now_us, bool skip_host_deinit)
 {
     atomic_store(&s_recording, false);
     for (int i = 0; i < REC_CAM_COUNT; i++) {
         avi_close(&s_writers[i], now_us);
     }
-    if (s_sd_card) {
+    if (s_sd_card && !skip_host_deinit) {
         esp_vfs_fat_sdcard_unmount(SD_REC_MOUNT_POINT, s_sd_card);
         s_sd_card = NULL;
     }
     atomic_store(&s_sd_mounted, false);
+}
+
+static void drain_write_queue_to_free(void)
+{
+    rec_slot_t *drain = NULL;
+    while (xQueueReceive(s_write_queue, &drain, 0) == pdTRUE) {
+        if (drain) {
+            xQueueSend(s_free_queue, &drain, portMAX_DELAY);
+        }
+    }
 }
 
 /* ============================================================================
@@ -562,12 +580,34 @@ static void sd_writer_task(void *arg)
     int64_t last_stats_us = esp_timer_get_time();
 
     while (1) {
-        /* 1. Mount SD card if not yet mounted (supports hot-insert after boot) */
+        /* 0. Handle pause request (Navigation Mode): drop queued frames, close AVI files, idle */
+        if (atomic_load(&s_paused)) {
+            drain_write_queue_to_free();
+            int64_t now_us = esp_timer_get_time();
+            for (int i = 0; i < REC_CAM_COUNT; i++) {
+                avi_close(&s_writers[i], now_us);
+            }
+            if (s_pause_ack_sem) {
+                xSemaphoreGive(s_pause_ack_sem);
+            }
+            while (atomic_load(&s_paused)) {
+                xSemaphoreTake(s_resume_sem, pdMS_TO_TICKS(100));
+            }
+            continue;
+        }
+
+        /* 1. Mount SD card if not yet mounted (only when background remount is allowed) */
         if (!atomic_load(&s_sd_mounted)) {
+            if (!atomic_load(&s_allow_remount)) {
+                vTaskDelay(pdMS_TO_TICKS(250));
+                continue;
+            }
             if (mount_sdcard() == ESP_OK) {
                 ensure_loop_free_space();
                 atomic_store(&s_sd_mounted, true);
-                atomic_store(&s_recording, true);
+                if (!atomic_load(&s_paused)) {
+                    atomic_store(&s_recording, true);
+                }
                 ESP_LOGI(TAG, "Dual-camera auto loop recording ACTIVE");
             } else {
                 vTaskDelay(pdMS_TO_TICKS(SD_REC_MOUNT_RETRY_MS));
@@ -578,6 +618,9 @@ static void sd_writer_task(void *arg)
         /* 2. Receive next compressed MJPEG frame from either USB or CSI camera */
         rec_slot_t *slot = NULL;
         if (xQueueReceive(s_write_queue, &slot, pdMS_TO_TICKS(250)) != pdTRUE) {
+            if (atomic_load(&s_paused)) {
+                continue;
+            }
             /* Periodic idle sync in case a camera paused/disconnected */
             int64_t now_us = esp_timer_get_time();
             for (int i = 0; i < REC_CAM_COUNT; i++) {
@@ -590,6 +633,12 @@ static void sd_writer_task(void *arg)
         }
 
         if (!slot) {
+            /* NULL sentinel used to wake task immediately on pause */
+            continue;
+        }
+
+        if (atomic_load(&s_paused)) {
+            xQueueSend(s_free_queue, &slot, portMAX_DELAY);
             continue;
         }
 
@@ -623,13 +672,11 @@ static void sd_writer_task(void *arg)
         if (io_ok) {
             atomic_fetch_add(&s_written_frames[cam], 1);
         } else {
-            ESP_LOGE(TAG, "SD write error on cam=%d; remounting card...", (int)cam);
-            unmount_sdcard(now_us);
-            /* Drain queued frames back to free pool while unmounted */
-            rec_slot_t *drain = NULL;
-            while (xQueueReceive(s_write_queue, &drain, 0) == pdTRUE) {
-                xQueueSend(s_free_queue, &drain, portMAX_DELAY);
-            }
+            bool allow_remount = atomic_load(&s_allow_remount);
+            ESP_LOGE(TAG, "SD write error on cam=%d; %s",
+                     (int)cam, allow_remount ? "remounting card..." : "recording stopped (Wi-Fi coex active)");
+            unmount_sdcard(now_us, !allow_remount);
+            drain_write_queue_to_free();
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
@@ -657,8 +704,13 @@ static void sd_writer_task(void *arg)
 esp_err_t sd_recorder_start(void)
 {
     s_free_queue = xQueueCreate(SD_REC_POOL_SLOTS, sizeof(rec_slot_t *));
-    s_write_queue = xQueueCreate(SD_REC_POOL_SLOTS, sizeof(rec_slot_t *));
-    ESP_RETURN_ON_FALSE(s_free_queue && s_write_queue, ESP_ERR_NO_MEM, TAG, "queue alloc failed");
+    s_write_queue = xQueueCreate(SD_REC_POOL_SLOTS + 2, sizeof(rec_slot_t *));
+    s_submit_mutex = xSemaphoreCreateMutex();
+    s_pause_ack_sem = xSemaphoreCreateBinary();
+    s_resume_sem = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(s_free_queue && s_write_queue && s_submit_mutex &&
+                        s_pause_ack_sem && s_resume_sem,
+                        ESP_ERR_NO_MEM, TAG, "sync/queue alloc failed");
 
     /* Allocate cache-line & DMA2D-aligned PSRAM frame pool (shared zero-copy with HW JPEG encoder) */
     const jpeg_encode_memory_alloc_cfg_t enc_mem_cfg = {
@@ -687,6 +739,16 @@ esp_err_t sd_recorder_start(void)
     ESP_RETURN_ON_ERROR(jpeg_new_encoder_engine(&enc_eng_cfg, &s_jpeg_enc),
                         TAG, "jpeg_new_encoder_engine failed");
 
+    /* Synchronous one-shot boot mount on Slot 0 BEFORE Slot 1 ESP-Hosted Wi-Fi starts */
+    if (mount_sdcard() == ESP_OK) {
+        ensure_loop_free_space();
+        atomic_store(&s_sd_mounted, true);
+        atomic_store(&s_recording, true);
+        ESP_LOGI(TAG, "Dual-camera auto loop recording ACTIVE (boot mount)");
+    } else {
+        ESP_LOGW(TAG, "No SD card mounted at boot");
+    }
+
     BaseType_t ok = xTaskCreatePinnedToCore(
         sd_writer_task, "sd_recorder", SD_REC_TASK_STACK,
         NULL, SD_REC_TASK_PRIO, NULL, SD_REC_TASK_CORE);
@@ -697,25 +759,100 @@ esp_err_t sd_recorder_start(void)
 
 bool sd_recorder_is_recording(void)
 {
-    return atomic_load(&s_recording);
+    return atomic_load(&s_recording) && !atomic_load(&s_paused);
+}
+
+void sd_recorder_set_remount_allowed(bool allowed)
+{
+    atomic_store(&s_allow_remount, allowed);
+    ESP_LOGI(TAG, "SD Slot 0 background remount %s", allowed ? "ENABLED" : "DISABLED (Wi-Fi coex)");
+}
+
+esp_err_t sd_recorder_set_paused(bool paused, uint32_t wait_ms)
+{
+    if (!s_submit_mutex || !s_write_queue) {
+        atomic_store(&s_paused, paused);
+        return ESP_OK;
+    }
+
+    if (paused) {
+        if (atomic_load(&s_paused)) {
+            return ESP_OK;
+        }
+
+        atomic_store(&s_paused, true);
+        atomic_store(&s_recording, false);
+
+        /* Barrier: wait for any in-flight HW JPEG encode or queue submit on Core 0 to finish */
+        xSemaphoreTake(s_submit_mutex, portMAX_DELAY);
+        xSemaphoreGive(s_submit_mutex);
+
+        /* Short-circuit immediately when no SD card is mounted */
+        if (!atomic_load(&s_sd_mounted)) {
+            return ESP_OK;
+        }
+
+        /* Clear stale ACK and wake sd_writer_task immediately via NULL sentinel */
+        xSemaphoreTake(s_pause_ack_sem, 0);
+        rec_slot_t *sentinel = NULL;
+        xQueueSend(s_write_queue, &sentinel, 0);
+
+        if (wait_ms > 0) {
+            if (xSemaphoreTake(s_pause_ack_sem, pdMS_TO_TICKS(wait_ms)) != pdTRUE) {
+                ESP_LOGW(TAG, "Timed out (%u ms) waiting for SD writer pause; reverting",
+                         (unsigned)wait_ms);
+                atomic_store(&s_paused, false);
+                if (atomic_load(&s_sd_mounted)) {
+                    atomic_store(&s_recording, true);
+                }
+                xSemaphoreGive(s_resume_sem);
+                return ESP_ERR_TIMEOUT;
+            }
+        }
+        ESP_LOGI(TAG, "SD loop recorder PAUSED (HW JPEG & Slot 0 idle)");
+        return ESP_OK;
+    } else {
+        if (!atomic_load(&s_paused)) {
+            return ESP_OK;
+        }
+        atomic_store(&s_paused, false);
+        if (atomic_load(&s_sd_mounted)) {
+            atomic_store(&s_recording, true);
+        }
+        xSemaphoreGive(s_resume_sem);
+        ESP_LOGI(TAG, "SD loop recorder RESUMED");
+        return ESP_OK;
+    }
 }
 
 void sd_recorder_submit_usb_mjpeg(const uint8_t *jpeg_data, size_t jpeg_len,
                                   uint32_t width, uint32_t height)
 {
-    if (!atomic_load(&s_recording) || !jpeg_data || jpeg_len == 0 || width == 0 || height == 0) {
+    if (!atomic_load(&s_recording) || atomic_load(&s_paused) ||
+        !s_submit_mutex || !jpeg_data || jpeg_len == 0 || width == 0 || height == 0) {
+        return;
+    }
+
+    if (xSemaphoreTake(s_submit_mutex, 0) != pdTRUE) {
+        return;
+    }
+
+    if (!atomic_load(&s_recording) || atomic_load(&s_paused)) {
+        xSemaphoreGive(s_submit_mutex);
         return;
     }
 
     rec_slot_t *slot = NULL;
     if (xQueueReceive(s_free_queue, &slot, 0) != pdTRUE) {
         atomic_fetch_add(&s_dropped_frames[REC_CAM_USB], 1);
+        xSemaphoreGive(s_submit_mutex);
         return;
     }
 
     if (jpeg_len > slot->capacity) {
         xQueueSend(s_free_queue, &slot, 0);
         atomic_fetch_add(&s_dropped_frames[REC_CAM_USB], 1);
+        xSemaphoreGive(s_submit_mutex);
         return;
     }
 
@@ -730,11 +867,14 @@ void sd_recorder_submit_usb_mjpeg(const uint8_t *jpeg_data, size_t jpeg_len,
         xQueueSend(s_free_queue, &slot, 0);
         atomic_fetch_add(&s_dropped_frames[REC_CAM_USB], 1);
     }
+
+    xSemaphoreGive(s_submit_mutex);
 }
 
 void sd_recorder_submit_csi_rgb565(const void *rgb565_data, uint32_t width, uint32_t height)
 {
-    if (!atomic_load(&s_recording) || !s_jpeg_enc || !rgb565_data || width == 0 || height == 0) {
+    if (!atomic_load(&s_recording) || atomic_load(&s_paused) ||
+        !s_submit_mutex || !s_jpeg_enc || !rgb565_data || width == 0 || height == 0) {
         return;
     }
 
@@ -745,9 +885,19 @@ void sd_recorder_submit_csi_rgb565(const void *rgb565_data, uint32_t width, uint
     }
 #endif
 
+    if (xSemaphoreTake(s_submit_mutex, 0) != pdTRUE) {
+        return;
+    }
+
+    if (!atomic_load(&s_recording) || atomic_load(&s_paused)) {
+        xSemaphoreGive(s_submit_mutex);
+        return;
+    }
+
     rec_slot_t *slot = NULL;
     if (xQueueReceive(s_free_queue, &slot, 0) != pdTRUE) {
         atomic_fetch_add(&s_dropped_frames[REC_CAM_CSI], 1);
+        xSemaphoreGive(s_submit_mutex);
         return;
     }
 
@@ -771,6 +921,7 @@ void sd_recorder_submit_csi_rgb565(const void *rgb565_data, uint32_t width, uint
     if (err != ESP_OK || out_len == 0) {
         xQueueSend(s_free_queue, &slot, 0);
         atomic_fetch_add(&s_dropped_frames[REC_CAM_CSI], 1);
+        xSemaphoreGive(s_submit_mutex);
         return;
     }
 
@@ -784,6 +935,8 @@ void sd_recorder_submit_csi_rgb565(const void *rgb565_data, uint32_t width, uint
         xQueueSend(s_free_queue, &slot, 0);
         atomic_fetch_add(&s_dropped_frames[REC_CAM_CSI], 1);
     }
+
+    xSemaphoreGive(s_submit_mutex);
 }
 
 void sd_recorder_get_stats(sd_recorder_stats_t *out_stats)

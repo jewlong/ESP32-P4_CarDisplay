@@ -95,12 +95,38 @@ i2c_master_bus_handle_t bsp_i2c_get_bus_handle(void);
  */
 esp_err_t bsp_touch_init_hook(void);
 
+#define BSP_TOUCH_MAX_POINTS        5
+
+typedef struct {
+    uint8_t track_id;
+    uint16_t x;
+    uint16_t y;
+    uint16_t size;
+} bsp_touch_point_t;
+
+typedef struct {
+    uint8_t count;
+    bsp_touch_point_t pts[BSP_TOUCH_MAX_POINTS];
+} bsp_touch_frame_t;
+
 /**
- * @brief Poll primary touch point from GT911.
+ * @brief Read a multi-touch sample from GT911 (sample-updated semantics).
+ *
+ * @param[out] out  Filled with 0..5 valid contact points (including hardware track_id)
+ *                  when a new GT911 scan sample is available.
+ * @return true ONLY when a new GT911 scan sample was ready (status & 0x80 != 0) and
+ *         the status register was cleared. In that case out->count == 0 indicates genuine
+ *         finger release. Returns false on I2C error or when no new scan is ready yet
+ *         (caller MUST retain previous touch state).
+ */
+bool bsp_touch_read_points(bsp_touch_frame_t *out);
+
+/**
+ * @brief Poll primary touch point from GT911 (legacy single-point wrapper).
  *
  * @param[out] x  Touch X coordinate (0..BSP_LCD_H_RES-1)
  * @param[out] y  Touch Y coordinate (0..BSP_LCD_V_RES-1)
- * @return true if a finger is currently touching the panel, false otherwise.
+ * @return true if a new sample reported a finger touching the panel, false otherwise.
  */
 bool bsp_touch_read_point(uint16_t *x, uint16_t *y);
 

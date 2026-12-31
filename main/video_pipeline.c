@@ -17,8 +17,13 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sd_recorder.h"
+#include "sdkconfig.h"
 #include "usb/usb_host.h"
 #include "usb/uvc_host.h"
+#if CONFIG_NAV_MIRROR_ENABLE
+#include "nav_stream.h"
+#include "nav_touch_tx.h"
+#endif
 
 static const char *TAG = "video_pipeline";
 
@@ -49,6 +54,7 @@ static QueueHandle_t s_connect_queue = NULL;
 static SemaphoreHandle_t s_disconnect_sem = NULL;
 static SemaphoreHandle_t s_frame_ready_sem = NULL;
 static SemaphoreHandle_t s_uvc_stream_mutex = NULL;
+static SemaphoreHandle_t s_nav_mode_mutex = NULL;
 static uvc_host_stream_hdl_t s_stream_hdl = NULL;
 
 /* Depth-1 latest-frame slot for UVC (drop stale frame, keep newest only) */
@@ -76,7 +82,14 @@ static atomic_uint_fast32_t s_xfer_err_cnt = 0;
 
 /* Live runtime-adjustable parameters & view mode */
 static atomic_int s_view_mode = VIDEO_VIEW_SIDE_BY_SIDE;
+static atomic_int s_last_camera_mode = VIDEO_VIEW_SIDE_BY_SIDE;
 static atomic_bool s_view_mode_dirty = true;
+static atomic_bool s_nav_available = false;
+#if CONFIG_NAV_MIRROR_ENABLE
+static atomic_int_fast64_t s_nav_enter_ts_us = 0;
+static atomic_int_fast64_t s_nav_last_frame_ts_us = 0;
+static atomic_bool s_nav_received_any = false;
+#endif
 static atomic_uint_fast32_t s_live_roi_offset_x = 0;
 static atomic_uint_fast32_t s_live_max_roi_offset_x = 112;
 static atomic_bool s_live_roi_x_initialized = false;
@@ -88,6 +101,7 @@ const char *video_pipeline_view_mode_name(video_view_mode_t mode)
     case VIDEO_VIEW_USB_ONLY:       return "USB_ONLY";
     case VIDEO_VIEW_SIDE_BY_SIDE:   return "SIDE_BY_SIDE";
     case VIDEO_VIEW_FRONT_ONLY:     return "FRONT_ONLY";
+    case VIDEO_VIEW_NAV_MAP:        return "NAV_MAP";
     default:                        return "UNKNOWN";
     }
 }
@@ -115,6 +129,9 @@ static float interval_to_fps(uint32_t interval_100ns)
 static void on_csi_frame_ready(void *ctx)
 {
     (void)ctx;
+    if (atomic_load(&s_view_mode) == VIDEO_VIEW_NAV_MAP) {
+        return;
+    }
     if (s_frame_ready_sem) {
         xSemaphoreGive(s_frame_ready_sem);
     }
@@ -209,7 +226,8 @@ static bool uvc_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
     if (!s_cfg.enable_display_output || !s_stream_active) {
         return true;
     }
-    if (atomic_load(&s_view_mode) == VIDEO_VIEW_FRONT_ONLY) {
+    int cur_mode = atomic_load(&s_view_mode);
+    if (cur_mode == VIDEO_VIEW_FRONT_ONLY || cur_mode == VIDEO_VIEW_NAV_MAP) {
         return true;
     }
 
@@ -489,6 +507,117 @@ static void build_ppa_srm_viewport(ppa_srm_oper_config_t *srm,
     srm->mode = PPA_TRANS_MODE_BLOCKING;
 }
 
+#if CONFIG_NAV_MIRROR_ENABLE
+/*
+ * Dedicated PPA SRM config for Navigation MJPEG buffers:
+ * - Uses 16-px / 8-px padded decoder stride (padded_w, padded_h) as in.pic_w/pic_h
+ * - Crops strictly inside (0, 0, active_w, active_h) so padding rows are never displayed
+ * - Uses exact 1.0x for 1024x600, 2.0x for 512x300, or aspect-preserving contain/fit
+ *   quantized to 1/16 step so no Google Maps UI elements are clipped.
+ */
+static void build_ppa_srm_nav_viewport(ppa_srm_oper_config_t *srm,
+                                       void *src_buf,
+                                       uint32_t padded_w, uint32_t padded_h,
+                                       uint32_t active_w, uint32_t active_h,
+                                       void *dst_fb)
+{
+    uint32_t bw = active_w & ~1U;
+    uint32_t bh = active_h & ~1U;
+    if (bw < 2U) bw = 2U;
+    if (bh < 2U) bh = 2U;
+
+    float scale = 1.0f;
+    if (bw == BSP_LCD_H_RES && bh == BSP_LCD_V_RES) {
+        scale = 1.0f;
+    } else if (bw == 512U && bh == 300U) {
+        scale = 2.0f;
+    } else {
+        float sx = (float)BSP_LCD_H_RES / (float)bw;
+        float sy = (float)BSP_LCD_V_RES / (float)bh;
+        scale = floorf(fminf(sx, sy) * 16.0f) / 16.0f;
+        if (scale < (1.0f / 16.0f)) {
+            scale = 1.0f / 16.0f;
+        }
+        if (scale > 15.9375f) {
+            scale = 15.9375f;
+        }
+        while (bw > 2U && (uint32_t)((float)bw * scale) > BSP_LCD_H_RES) {
+            bw -= 2U;
+        }
+        while (bh > 2U && (uint32_t)((float)bh * scale) > BSP_LCD_V_RES) {
+            bh -= 2U;
+        }
+    }
+
+    uint32_t out_w = (uint32_t)((float)bw * scale);
+    uint32_t out_h = (uint32_t)((float)bh * scale);
+    if (out_w > BSP_LCD_H_RES) out_w = BSP_LCD_H_RES;
+    if (out_h > BSP_LCD_V_RES) out_h = BSP_LCD_V_RES;
+
+    uint32_t out_ox = (BSP_LCD_H_RES - out_w) / 2U;
+    uint32_t out_oy = (BSP_LCD_V_RES - out_h) / 2U;
+
+    memset(srm, 0, sizeof(*srm));
+    srm->in.buffer = src_buf;
+    srm->in.pic_w = padded_w;
+    srm->in.pic_h = padded_h;
+    srm->in.block_w = bw;
+    srm->in.block_h = bh;
+    srm->in.block_offset_x = 0;
+    srm->in.block_offset_y = 0;
+    srm->in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+
+    srm->out.buffer = dst_fb;
+    srm->out.buffer_size = BSP_LCD_FB_SIZE_BYTES;
+    srm->out.pic_w = BSP_LCD_H_RES;
+    srm->out.pic_h = BSP_LCD_V_RES;
+    srm->out.block_offset_x = out_ox;
+    srm->out.block_offset_y = out_oy;
+    srm->out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+
+    srm->rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
+    srm->scale_x = scale;
+    srm->scale_y = scale;
+    srm->mirror_x = false;
+    srm->mirror_y = false;
+    srm->rgb_swap = false;
+    srm->byte_swap = false;
+    srm->alpha_update_mode = PPA_ALPHA_NO_CHANGE;
+    srm->mode = PPA_TRANS_MODE_BLOCKING;
+}
+
+static void draw_nav_signal_lost_banner(bsp_display_t *disp)
+{
+    if (!disp) {
+        return;
+    }
+    uint16_t *fb = (uint16_t *)bsp_display_get_back_fb(disp);
+    if (!fb) {
+        return;
+    }
+    const size_t total_px = (size_t)BSP_LCD_H_RES * BSP_LCD_V_RES;
+    memset(fb, 0, total_px * sizeof(uint16_t));
+
+    /* Centered 320x80 red banner with 4-px white border */
+    const uint32_t bw = 320U;
+    const uint32_t bh = 80U;
+    const uint32_t x0 = (BSP_LCD_H_RES - bw) / 2U;
+    const uint32_t y0 = (BSP_LCD_V_RES - bh) / 2U;
+    const uint16_t color_red = 0xC000;
+    const uint16_t color_white = 0xFFFF;
+
+    for (uint32_t y = y0; y < y0 + bh; y++) {
+        uint16_t *row = fb + y * BSP_LCD_H_RES;
+        bool y_border = (y < y0 + 4U) || (y >= y0 + bh - 4U);
+        for (uint32_t x = x0; x < x0 + bw; x++) {
+            bool x_border = (x < x0 + 4U) || (x >= x0 + bw - 4U);
+            row[x] = (y_border || x_border) ? color_white : color_red;
+        }
+    }
+    bsp_display_present(disp, true);
+}
+#endif /* CONFIG_NAV_MIRROR_ENABLE */
+
 /*
  * Core 0 task: manages USB UVC camera hot-plug, descriptor negotiation, open, and clean disconnect.
  * Decoupled from Core 1 compositor so MIPI-CSI front camera runs smoothly even when USB is unplugged.
@@ -637,6 +766,10 @@ static void video_compositor_task(void *arg)
     int64_t jpeg_us_accum = 0;
     int64_t ppa_us_accum = 0;
     int64_t stats_ts_us = esp_timer_get_time();
+#if CONFIG_NAV_MIRROR_ENABLE
+    uint32_t last_nav_w = 0;
+    uint32_t last_nav_h = 0;
+#endif
 
     while (1) {
         xSemaphoreTake(s_frame_ready_sem, pdMS_TO_TICKS(100));
@@ -647,11 +780,17 @@ static void video_compositor_task(void *arg)
         if (atomic_exchange(&s_view_mode_dirty, false) && s_cfg.display) {
             bsp_display_fill_solid_rgb565(s_cfg.display, RGB565_BLACK);
             bsp_display_fill_solid_rgb565(s_cfg.display, RGB565_BLACK);
+#if CONFIG_NAV_MIRROR_ENABLE
+            last_nav_w = 0;
+            last_nav_h = 0;
+#endif
         }
 
         /* Step 1: Decode newest USB UVC MJPEG frame if needed by current view mode */
         bool usb_updated = false;
-        if (s_cfg.enable_display_output && mode != VIDEO_VIEW_FRONT_ONLY) {
+        if (s_cfg.enable_display_output &&
+            mode != VIDEO_VIEW_FRONT_ONLY &&
+            mode != VIDEO_VIEW_NAV_MAP) {
             xSemaphoreTake(s_uvc_stream_mutex, portMAX_DELAY);
             uvc_host_frame_t *frame = NULL;
             taskENTER_CRITICAL(&s_frame_mux);
@@ -761,6 +900,96 @@ static void video_compositor_task(void *arg)
                     csi_camera_release_frame(&csi_frame);
                 }
             }
+#if CONFIG_NAV_MIRROR_ENABLE
+            else if (mode == VIDEO_VIEW_NAV_MAP) {
+                nav_jpeg_frame_t nav_frame = {0};
+                if (nav_stream_acquire_latest(&nav_frame)) {
+                    jpeg_decode_picture_info_t info = {0};
+                    esp_err_t ierr = jpeg_decoder_get_info(nav_frame.data, (uint32_t)nav_frame.len, &info);
+                    if (ierr == ESP_OK &&
+                        info.width >= 16U && info.width <= 1920U &&
+                        info.height >= 16U && info.height <= 1088U) {
+                        uint32_t align_x = 16U;
+                        uint32_t align_y = 16U;
+                        if (info.sample_method == JPEG_DOWN_SAMPLING_YUV422) {
+                            align_x = 16U;
+                            align_y = 8U;
+                        } else if (info.sample_method == JPEG_DOWN_SAMPLING_YUV444 ||
+                                   info.sample_method == JPEG_DOWN_SAMPLING_GRAY) {
+                            align_x = 8U;
+                            align_y = 8U;
+                        }
+                        uint32_t padded_w = (info.width + align_x - 1U) & ~(align_x - 1U);
+                        uint32_t padded_h = (info.height + align_y - 1U) & ~(align_y - 1U);
+
+                        if (info.width != last_nav_w || info.height != last_nav_h) {
+                            bsp_display_fill_solid_rgb565(s_cfg.display, RGB565_BLACK);
+                            bsp_display_fill_solid_rgb565(s_cfg.display, RGB565_BLACK);
+                            back_fb = bsp_display_get_back_fb(s_cfg.display);
+                            last_nav_w = info.width;
+                            last_nav_h = info.height;
+                        }
+
+                        xSemaphoreTake(s_uvc_stream_mutex, portMAX_DELAY);
+                        s_usb_decoded_valid = false;
+                        if (ensure_hw_decode_buffers(padded_w, padded_h) == ESP_OK && s_rgb565_buf) {
+                            const int64_t t0 = esp_timer_get_time();
+                            uint32_t decoded_bytes = 0;
+                            esp_err_t jerr = jpeg_decoder_process(
+                                s_jpeg_dec, &jpeg_cfg,
+                                nav_frame.data, (uint32_t)nav_frame.len,
+                                s_rgb565_buf, (uint32_t)s_rgb565_buf_size,
+                                &decoded_bytes);
+                            const int64_t t1 = esp_timer_get_time();
+
+                            if (jerr == ESP_OK) {
+                                jpeg_frames++;
+                                jpeg_us_accum += (t1 - t0);
+                                atomic_store(&s_nav_last_frame_ts_us, t1);
+                                atomic_store(&s_nav_received_any, true);
+
+                                ppa_srm_oper_config_t srm_nav;
+                                build_ppa_srm_nav_viewport(&srm_nav,
+                                                           s_rgb565_buf,
+                                                           padded_w, padded_h,
+                                                           info.width, info.height,
+                                                           back_fb);
+                                if (ppa_do_scale_rotate_mirror(s_ppa_srm, &srm_nav) == ESP_OK) {
+                                    rendered_any = true;
+                                } else {
+                                    ppa_err_cnt++;
+                                }
+                            } else {
+                                jpeg_err_cnt++;
+                            }
+                        } else {
+                            jpeg_err_cnt++;
+                        }
+                        xSemaphoreGive(s_uvc_stream_mutex);
+                    } else {
+                        jpeg_err_cnt++;
+                    }
+                    nav_stream_release_latest(&nav_frame);
+                } else {
+                    /* Check initial-connect grace period vs post-frame 3s signal-loss watchdog */
+                    int64_t now_us = esp_timer_get_time();
+                    bool got_any = atomic_load(&s_nav_received_any);
+                    int64_t ref_us = got_any ? atomic_load(&s_nav_last_frame_ts_us)
+                                             : atomic_load(&s_nav_enter_ts_us);
+                    int64_t limit_us = got_any
+                                           ? ((int64_t)CONFIG_NAV_SIGNAL_LOSS_TIMEOUT_MS * 1000LL)
+                                           : ((int64_t)CONFIG_NAV_INITIAL_CONNECT_GRACE_MS * 1000LL);
+                    if (ref_us > 0 && (now_us - ref_us) >= limit_us) {
+                        ESP_LOGW(TAG, "Navigation signal timeout (%s, %lld ms); returning to camera",
+                                 got_any ? "stream lost" : "initial connect",
+                                 (long long)((now_us - ref_us) / 1000LL));
+                        draw_nav_signal_lost_banner(s_cfg.display);
+                        vTaskDelay(pdMS_TO_TICKS(800));
+                        video_pipeline_set_nav_mode(false);
+                    }
+                }
+            }
+#endif /* CONFIG_NAV_MIRROR_ENABLE */
 
             if (rendered_any) {
                 const int64_t tp1 = esp_timer_get_time();
@@ -788,12 +1017,26 @@ static void video_compositor_task(void *arg)
             float avg_jpeg_ms = (jpeg_frames > 0) ? ((float)jpeg_us_accum / (float)jpeg_frames / 1000.0f) : 0.0f;
             float avg_ppa_ms = (disp_frames > 0) ? ((float)ppa_us_accum / (float)disp_frames / 1000.0f) : 0.0f;
 
-            ESP_LOGI(TAG, "[%s] disp=%.1f fps | usb=%.1f (drop=%u) csi=%.1f | jpeg=%.1fms ppa=%.1fms | jerr=%u perr=%u ovf=%u udf=%u",
-                     video_pipeline_view_mode_name(mode),
-                     disp_fps, usb_fps, (unsigned)usb_drop, csi_fps,
-                     avg_jpeg_ms, avg_ppa_ms,
-                     (unsigned)jpeg_err_cnt, (unsigned)ppa_err_cnt,
-                     (unsigned)ovf, (unsigned)udf);
+#if CONFIG_NAV_MIRROR_ENABLE
+            if (mode == VIDEO_VIEW_NAV_MAP) {
+                nav_stream_stats_t ns = {0};
+                nav_stream_take_stats(&ns);
+                float nav_rx_fps = (float)ns.rx_frames / dt_s;
+                float nav_kbps = ((float)ns.rx_bytes * 8.0f) / (dt_s * 1000.0f);
+                ESP_LOGI(TAG, "[NAV_MAP] disp=%.1f fps | rx=%.1f (drop=%u) %.0f kbps tcp=%d | jpeg=%.1fms ppa=%.1fms | jerr=%u perr=%u",
+                         disp_fps, nav_rx_fps, (unsigned)ns.dropped_frames, nav_kbps,
+                         (int)ns.tcp_connected, avg_jpeg_ms, avg_ppa_ms,
+                         (unsigned)jpeg_err_cnt, (unsigned)ppa_err_cnt);
+            } else
+#endif
+            {
+                ESP_LOGI(TAG, "[%s] disp=%.1f fps | usb=%.1f (drop=%u) csi=%.1f | jpeg=%.1fms ppa=%.1fms | jerr=%u perr=%u ovf=%u udf=%u",
+                         video_pipeline_view_mode_name(mode),
+                         disp_fps, usb_fps, (unsigned)usb_drop, csi_fps,
+                         avg_jpeg_ms, avg_ppa_ms,
+                         (unsigned)jpeg_err_cnt, (unsigned)ppa_err_cnt,
+                         (unsigned)ovf, (unsigned)udf);
+            }
 
             disp_frames = 0;
             jpeg_frames = 0;
@@ -813,17 +1056,20 @@ esp_err_t video_pipeline_start(const video_pipeline_config_t *cfg)
     atomic_store(&s_live_roi_x_initialized, false);
 
     video_view_mode_t init_mode = cfg->initial_view_mode;
-    if (init_mode >= VIDEO_VIEW_MODE_COUNT) {
+    if (init_mode >= VIDEO_VIEW_CAMERA_MODE_COUNT) {
         init_mode = VIDEO_VIEW_SIDE_BY_SIDE;
     }
     atomic_store(&s_view_mode, (int)init_mode);
+    atomic_store(&s_last_camera_mode, (int)init_mode);
     atomic_store(&s_view_mode_dirty, true);
 
     s_connect_queue = xQueueCreate(1, sizeof(uvc_connect_msg_t));
     s_disconnect_sem = xSemaphoreCreateBinary();
     s_frame_ready_sem = xSemaphoreCreateBinary();
     s_uvc_stream_mutex = xSemaphoreCreateMutex();
-    ESP_RETURN_ON_FALSE(s_connect_queue && s_disconnect_sem && s_frame_ready_sem && s_uvc_stream_mutex,
+    s_nav_mode_mutex = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(s_connect_queue && s_disconnect_sem && s_frame_ready_sem &&
+                        s_uvc_stream_mutex && s_nav_mode_mutex,
                         ESP_ERR_NO_MEM, TAG, "sync alloc failed");
 
     /* 1. Initialize HW JPEG decoder engine */
@@ -900,12 +1146,134 @@ esp_err_t video_pipeline_start(const video_pipeline_config_t *cfg)
     return ESP_OK;
 }
 
+void video_pipeline_set_nav_available(bool available)
+{
+    atomic_store(&s_nav_available, available);
+}
+
+void video_pipeline_notify_nav_frame(void)
+{
+    if (atomic_load(&s_view_mode) == VIDEO_VIEW_NAV_MAP && s_frame_ready_sem) {
+        xSemaphoreGive(s_frame_ready_sem);
+    }
+}
+
+bool video_pipeline_is_nav_mode(void)
+{
+    return atomic_load(&s_view_mode) == VIDEO_VIEW_NAV_MAP;
+}
+
+video_view_mode_t video_pipeline_set_nav_mode(bool enable)
+{
+#if !CONFIG_NAV_MIRROR_ENABLE
+    (void)enable;
+    return (video_view_mode_t)atomic_load(&s_view_mode);
+#else
+    if (!s_nav_mode_mutex) {
+        return (video_view_mode_t)atomic_load(&s_view_mode);
+    }
+
+    xSemaphoreTake(s_nav_mode_mutex, portMAX_DELAY);
+    video_view_mode_t cur = (video_view_mode_t)atomic_load(&s_view_mode);
+
+    if (enable) {
+        if (cur == VIDEO_VIEW_NAV_MAP) {
+            xSemaphoreGive(s_nav_mode_mutex);
+            return cur;
+        }
+        if (!atomic_load(&s_nav_available)) {
+            ESP_LOGW(TAG, "Navigation mode unavailable (Wi-Fi/stream init failed)");
+            xSemaphoreGive(s_nav_mode_mutex);
+            return cur;
+        }
+
+        /* 1. Save active camera mode and switch view mode so UVC/CSI skip decode & wake */
+        if (cur < VIDEO_VIEW_CAMERA_MODE_COUNT) {
+            atomic_store(&s_last_camera_mode, (int)cur);
+        }
+        atomic_store(&s_view_mode, (int)VIDEO_VIEW_NAV_MAP);
+        atomic_store(&s_view_mode_dirty, true);
+
+        /* 2. Pause SD recorder so single HW JPEG engine & SDMMC controller are completely idle */
+        esp_err_t perr = sd_recorder_set_paused(true, 500);
+        if (perr != ESP_OK) {
+            ESP_LOGW(TAG, "Aborting Nav switch: sd_recorder_set_paused failed (%s)",
+                     esp_err_to_name(perr));
+            video_view_mode_t restore = (video_view_mode_t)atomic_load(&s_last_camera_mode);
+            atomic_store(&s_view_mode, (int)restore);
+            atomic_store(&s_view_mode_dirty, true);
+            if (s_frame_ready_sem) {
+                xSemaphoreGive(s_frame_ready_sem);
+            }
+            xSemaphoreGive(s_nav_mode_mutex);
+            return restore;
+        }
+
+        /* 3. Reset signal-loss timers and activate TCP MJPEG stream */
+        int64_t now_us = esp_timer_get_time();
+        atomic_store(&s_nav_enter_ts_us, now_us);
+        atomic_store(&s_nav_last_frame_ts_us, now_us);
+        atomic_store(&s_nav_received_any, false);
+        nav_stream_set_active(true);
+
+        if (s_frame_ready_sem) {
+            xSemaphoreGive(s_frame_ready_sem);
+        }
+        ESP_LOGI(TAG, "View mode changed: %s -> NAV_MAP", video_pipeline_view_mode_name(cur));
+        xSemaphoreGive(s_nav_mode_mutex);
+        return VIDEO_VIEW_NAV_MAP;
+    } else {
+        if (cur != VIDEO_VIEW_NAV_MAP) {
+            xSemaphoreGive(s_nav_mode_mutex);
+            return cur;
+        }
+
+        /* 1. Cancel any active remote touch gesture and stop TCP MJPEG reception */
+        nav_touch_tx_send_cancel();
+        nav_stream_set_active(false);
+
+        /* 2. Restore saved camera view immediately (UVC & CSI never tore down -> <33ms return) */
+        video_view_mode_t restore = (video_view_mode_t)atomic_load(&s_last_camera_mode);
+        if (restore >= VIDEO_VIEW_CAMERA_MODE_COUNT) {
+            restore = VIDEO_VIEW_SIDE_BY_SIDE;
+        }
+        atomic_store(&s_view_mode, (int)restore);
+        atomic_store(&s_view_mode_dirty, true);
+        if (s_frame_ready_sem) {
+            xSemaphoreGive(s_frame_ready_sem);
+        }
+
+        /* 3. Resume dual-camera SD loop recording */
+        sd_recorder_set_paused(false, 0);
+
+        ESP_LOGI(TAG, "View mode changed: NAV_MAP -> %s", video_pipeline_view_mode_name(restore));
+        xSemaphoreGive(s_nav_mode_mutex);
+        return restore;
+    }
+#endif /* CONFIG_NAV_MIRROR_ENABLE */
+}
+
+video_view_mode_t video_pipeline_toggle_nav_mode(void)
+{
+    return video_pipeline_set_nav_mode(!video_pipeline_is_nav_mode());
+}
+
 void video_pipeline_set_view_mode(video_view_mode_t mode)
 {
     if (mode >= VIDEO_VIEW_MODE_COUNT) {
         return;
     }
+    if (mode == VIDEO_VIEW_NAV_MAP) {
+        (void)video_pipeline_set_nav_mode(true);
+        return;
+    }
+    if (video_pipeline_is_nav_mode()) {
+        atomic_store(&s_last_camera_mode, (int)mode);
+        (void)video_pipeline_set_nav_mode(false);
+        return;
+    }
     int prev = atomic_exchange(&s_view_mode, (int)mode);
+    atomic_store(&s_last_camera_mode, (int)mode);
     if (prev != (int)mode) {
         atomic_store(&s_view_mode_dirty, true);
         if (s_frame_ready_sem) {
@@ -920,9 +1288,12 @@ void video_pipeline_set_view_mode(video_view_mode_t mode)
 video_view_mode_t video_pipeline_cycle_view_mode(int delta)
 {
     int cur = atomic_load(&s_view_mode);
-    int next = (cur + delta) % (int)VIDEO_VIEW_MODE_COUNT;
+    if (cur == VIDEO_VIEW_NAV_MAP) {
+        return VIDEO_VIEW_NAV_MAP;
+    }
+    int next = (cur + delta) % (int)VIDEO_VIEW_CAMERA_MODE_COUNT;
     if (next < 0) {
-        next += (int)VIDEO_VIEW_MODE_COUNT;
+        next += (int)VIDEO_VIEW_CAMERA_MODE_COUNT;
     }
     video_pipeline_set_view_mode((video_view_mode_t)next);
     return (video_view_mode_t)next;

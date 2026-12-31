@@ -1,0 +1,88 @@
+menu "A-Pillar Navigation Mirroring"
+
+    config NAV_MIRROR_ENABLE
+        bool "Enable Wi-Fi MJPEG Navigation Mirroring (ESP32-C6 STA)"
+        default y
+        help
+            Enable Wi-Fi STA connection via onboard ESP32-C6 (esp_hosted SDIO)
+            to receive Google Maps MJPEG streams from a smartphone hotspot and
+            send GT911 multi-touch UDP snapshots back. Disable for zero-Wi-Fi
+            rollback to pure blind-spot camera + dashcam mode.
+
+    config NAV_WIFI_SSID
+        string "Smartphone Hotspot SSID"
+        depends on NAV_MIRROR_ENABLE
+        default ""
+        help
+            SSID of the smartphone Mobile Hotspot (e.g. Samsung Note 20).
+            Leave empty to skip auto-connect until configured in sdkconfig or NVS.
+
+    config NAV_WIFI_PASSWORD
+        string "Smartphone Hotspot Password"
+        depends on NAV_MIRROR_ENABLE
+        default ""
+        help
+            WPA2/WPA3 passphrase for the smartphone Mobile Hotspot.
+
+    choice NAV_STREAM_PROTOCOL
+        prompt "Navigation MJPEG Stream Protocol"
+        depends on NAV_MIRROR_ENABLE
+        default NAV_PROTO_HTTP_MJPEG
+        help
+            Select the MJPEG transport protocol used by the smartphone sender.
+
+        config NAV_PROTO_HTTP_MJPEG
+            bool "Phase 1: HTTP MJPEG (e.g. ScreenStream)"
+            help
+                Connect to http://<gateway_ip>:<port><path> using HTTP/1.0 and
+                parse multipart/x-mixed-replace MJPEG frames.
+
+        config NAV_PROTO_BIN_TCP
+            bool "Phase 2: Binary TCP (:5000) + UDP Touch (:5001)"
+            help
+                Connect to <gateway_ip>:<port> receiving 12-byte little-endian
+                headers (magic='MJPG', seq, len) + Baseline JPEG payload.
+    endchoice
+
+    config NAV_HTTP_PORT
+        int "Phase 1 HTTP MJPEG Port"
+        depends on NAV_MIRROR_ENABLE && NAV_PROTO_HTTP_MJPEG
+        range 1 65535
+        default 8080
+
+    config NAV_HTTP_PATH
+        string "Phase 1 HTTP MJPEG Path"
+        depends on NAV_MIRROR_ENABLE && NAV_PROTO_HTTP_MJPEG
+        default "/stream.mjpeg"
+
+    config NAV_BIN_TCP_PORT
+        int "Phase 2 Binary TCP Video Port"
+        depends on NAV_MIRROR_ENABLE && NAV_PROTO_BIN_TCP
+        range 1 65535
+        default 5000
+
+    config NAV_TOUCH_UDP_PORT
+        int "Phase 2 UDP Multi-Touch Port"
+        depends on NAV_MIRROR_ENABLE
+        range 1 65535
+        default 5001
+
+    config NAV_SIGNAL_LOSS_TIMEOUT_MS
+        int "Navigation Signal-Loss Timeout (ms)"
+        depends on NAV_MIRROR_ENABLE
+        range 500 30000
+        default 3000
+        help
+            Maximum duration without a valid decoded navigation frame before
+            displaying the signal-lost banner and returning to camera view.
+
+    config NAV_INITIAL_CONNECT_GRACE_MS
+        int "Initial Navigation Connect Grace Period (ms)"
+        depends on NAV_MIRROR_ENABLE
+        range 1000 60000
+        default 10000
+        help
+            Grace period after entering Navigation Mode before the signal-loss
+            watchdog triggers, allowing time for TCP connect and first frame.
+
+endmenu

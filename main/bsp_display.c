@@ -377,9 +377,9 @@ esp_err_t bsp_touch_init_hook(void)
     return ESP_OK;
 }
 
-bool bsp_touch_read_point(uint16_t *x, uint16_t *y)
+bool bsp_touch_read_points(bsp_touch_frame_t *out)
 {
-    if (!s_gt911_dev || !x || !y) {
+    if (!s_gt911_dev || !out) {
         return false;
     }
 
@@ -391,29 +391,58 @@ bool bsp_touch_read_point(uint16_t *x, uint16_t *y)
     }
 
     if ((status & 0x80U) == 0U) {
-        return false; /* No new sample ready */
+        return false; /* No new sample ready yet; caller retains previous state */
     }
 
+    out->count = 0;
     uint8_t touch_cnt = status & 0x0FU;
-    bool touched = false;
 
-    if (touch_cnt > 0 && touch_cnt <= 5) {
-        const uint8_t reg_pt0[2] = {0x81, 0x50};
-        uint8_t buf[4] = {0};
-        if (i2c_master_transmit_receive(s_gt911_dev, reg_pt0, sizeof(reg_pt0),
-                                        buf, sizeof(buf), 20) == ESP_OK) {
-            uint16_t rx = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
-            uint16_t ry = (uint16_t)buf[2] | ((uint16_t)buf[3] << 8);
-            if (rx < BSP_LCD_H_RES && ry < BSP_LCD_V_RES) {
-                *x = rx;
-                *y = ry;
-                touched = true;
+    if (touch_cnt > 0 && touch_cnt <= BSP_TOUCH_MAX_POINTS) {
+        const uint8_t reg_pts[2] = {0x81, 0x4F};
+        uint8_t buf[BSP_TOUCH_MAX_POINTS * 8] = {0};
+        const size_t read_len = (size_t)touch_cnt * 8U;
+
+        if (i2c_master_transmit_receive(s_gt911_dev, reg_pts, sizeof(reg_pts),
+                                        buf, read_len, 20) == ESP_OK) {
+            uint8_t valid = 0;
+            for (uint8_t i = 0; i < touch_cnt; i++) {
+                const uint8_t *p = &buf[i * 8U];
+                uint8_t tid = p[0];
+                uint16_t rx = (uint16_t)p[1] | ((uint16_t)p[2] << 8);
+                uint16_t ry = (uint16_t)p[3] | ((uint16_t)p[4] << 8);
+                uint16_t rsz = (uint16_t)p[5] | ((uint16_t)p[6] << 8);
+                if (rx >= BSP_LCD_H_RES) {
+                    rx = BSP_LCD_H_RES - 1U;
+                }
+                if (ry >= BSP_LCD_V_RES) {
+                    ry = BSP_LCD_V_RES - 1U;
+                }
+                out->pts[valid].track_id = tid;
+                out->pts[valid].x = rx;
+                out->pts[valid].y = ry;
+                out->pts[valid].size = rsz;
+                valid++;
             }
+            out->count = valid;
         }
     }
 
-    /* Clear buffer status register (0x814E = 0x00) */
+    /* Always clear buffer status register (0x814E = 0x00) whenever status & 0x80 was set */
     const uint8_t clear_cmd[3] = {0x81, 0x4E, 0x00};
     i2c_master_transmit(s_gt911_dev, clear_cmd, sizeof(clear_cmd), 20);
-    return touched;
+    return true;
+}
+
+bool bsp_touch_read_point(uint16_t *x, uint16_t *y)
+{
+    if (!x || !y) {
+        return false;
+    }
+    bsp_touch_frame_t frame = {0};
+    if (!bsp_touch_read_points(&frame) || frame.count == 0) {
+        return false;
+    }
+    *x = frame.pts[0].x;
+    *y = frame.pts[0].y;
+    return true;
 }

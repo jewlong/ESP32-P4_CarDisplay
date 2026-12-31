@@ -53,13 +53,57 @@
 * **優點**：
   * 資料量極小（數十 bytes），完全不影響 USB UVC 盲點顯示效能與延遲。
   * 可直接作為 OSD 疊加在盲點影像角落，行車時同時掌握盲點與下一個路口提示。
+  * 手機可自由**切換其他 App 或直接鎖屏關閉螢幕**，Google Maps 通知列的導航資訊仍會持續更新（需將轉發 App 加入電池最佳化白名單）。
 
 ### 方案 2：完整地圖畫面投放（Android 轉 MJPEG -> ESP32-P4 硬解）
-* **原理**：Android 端利用 `MediaProjection` 擷取螢幕畫面並壓縮為 **MJPEG**，經 Wi-Fi 串流至 ESP32-P4；ESP32-P4 利用**硬體 JPEG 解碼器 + PPA 縮放**輸出至 1024×600 螢幕。
-* **特點**：
+
+> **正式設計文件與實作狀態**：完整系統架構、雙核分工、協定定義與分階段驗證計畫請見 [wifi_mjpeg_nav_mirroring.md](./designs/wifi_mjpeg_nav_mirroring.md)。**Phase 1 ESP32-P4 接收端韌體已實作**（含 `partitions.csv`、Slot 0/1 SDMMC 共存與暫停 SD 錄影、GT911 多點 `track_id` 與三指切換、Depth-1 三緩衝 HTTP MJPEG / Binary TCP 接收、UDP 多點觸控發送及 `tools/nav_bench_sim.py` 模擬腳本）。
+
+#### 2-1. 標準作法（`MediaProjection` 主螢幕擷取）
+* **原理**：Android 端利用 `MediaProjection` 擷取主螢幕畫面並壓縮為 **MJPEG**，經 Wi-Fi 串流至 ESP32-P4；ESP32-P4 利用**硬體 JPEG 解碼器 + PPA 縮放**輸出至 1024×600 螢幕。
+* **特點與限制**：
   * 導航地圖僅需 5–10 FPS 即足夠流暢，能發揮 ESP32-P4 硬體 JPEG 解碼優勢。
+  * **不支援切 App 與關螢幕**：切換至其他 App 時，投屏畫面會跟著切換（Android 14+ 雖有單一 App 錄製，但地圖退至背景後系統會暫停渲染）；按電源鍵關閉螢幕後，主螢幕停止繪製，投屏端會黑屏或停格。較適合搭配車上閒置備用機使用。
   * 若需從螢幕反向觸控操作手機，Android 端需額外開啟無障礙權限（Accessibility Service）。
-  * 需在手機端常駐轉流 App，手機會較耗電與發熱。
+  * 需在手機端常駐轉流 App 且螢幕常亮，手機較耗電與發熱。
+
+#### 2-2. 進階作法：Shizuku / ADB 獨立虛擬螢幕（類似 `scrcpy` 原理）
+若希望以**主力手機**投放完整 Google Maps，同時保留「手機自由切其他 App」與「關閉手機實體螢幕省電」能力，可參考開源專案 `scrcpy`（v3.0+ `--new-display` / `--turn-screen-off`）的原理，透過 **Shizuku** 在免 Root 手機上取得 **ADB（`shell` / UID 2000）等級權限**來實作。
+
+* **為何需要 Shizuku / ADB 權限**：
+  * 一般 Android App 受限於沙盒，無法建立可執行第三方 App 的獨立虛擬螢幕、無法在不休眠的前提下關閉實體螢幕，也無法跨螢幕注入觸控事件。
+  * **Shizuku** 利用 Android 11+ 內建的「無線偵錯」，於本機啟動一個 `shell` 權限背景服務，讓投屏 App **免接電腦、免 Root** 即可呼叫系統隱藏 API（Hidden APIs）。
+* **運作架構（手機端 -> ESP32-P4）**：
+  ```text
+  [Android 手機]
+    ├── 主螢幕（實體面板）：自由使用其他 App，或單獨關閉面板背光（偽息屏）
+    └── 獨立虛擬螢幕 (1024×600, VirtualDisplay via Shizuku)
+          ├── 前景運行 Google Maps / 測速 App（原生橫向比例、不被暫停）
+          ├── ImageReader 擷取畫面 (5–10 FPS) ──► 壓縮為 JPEG (MJPEG)
+          └── 經 Wi-Fi (TCP/UDP) 串流 ──► [ESP32-P4 硬體 JPEG 解碼 -> MIPI-DSI 1024×600]
+                                                │
+          ◄── GT911 觸控座標回傳 ────────────────┘
+              (Shizuku 呼叫 InputManager 指定 virtualDisplayId 注入觸控)
+  ```
+  1. **原生 1024×600 虛擬螢幕**：透過 `DisplayManager` 建立 `1024×600` 的 `VirtualDisplay`，與 JC1060P470C 面板 1:1 匹配；Google Maps 會自動切換為橫向寬螢幕排版，無黑邊且不需額外縮放。
+  2. **獨立背景前景化**：透過指定 `displayId` 啟動 Google Maps（等同 `am start --display <id>`），地圖在虛擬螢幕中維持前景活躍狀態，手機主螢幕可獨立操作其他 App。
+  3. **MJPEG 輸出（不可直接照搬 `scrcpy` 串流）**：`scrcpy` 輸出為 H.264/H.265，而 ESP32-P4 無 H.264 硬體解碼器；但可參考 `scrcpy-server` 的虛擬螢幕與輸入控制邏輯，將輸出端由 `MediaCodec (H.264)` 改為 `ImageReader -> JPEG`。
+  4. **實體螢幕偽息屏**：透過反射呼叫 `SurfaceControl.setDisplayPowerMode(physicalDisplayToken, POWER_MODE_OFF)`，僅關閉手機實體面板電源（省電、降溫、防 AMOLED 烙印），不讓系統鎖屏休眠，虛擬螢幕持續渲染輸出。
+  5. **獨立反向觸控（選配）**：ESP32-P4 回傳 GT911 觸控座標，手機端以 `InputManager.injectInputEvent()` 帶入 `virtualDisplayId` 精準操作虛擬螢幕中的地圖，不干擾手機主螢幕。
+* **實車使用限制與注意事項**：
+  * **重開機需重啟 Shizuku**：手機重開機後無線偵錯會關閉，需手動重新啟動一次 Shizuku（未重開機前，日常上下車不需重設）。
+  * **廠商 ROM 相容性差異**：Pixel 與三星（One UI）相容性最佳；小米（HyperOS/MIUI）、OPPO、Vivo 等 ROM 常封鎖 ADB 模擬輸入或魔改關屏 API，需於開發者選項額外開啟「USB 偵錯（安全設定）」等權限且須實機驗證。
+  * **Android 版本維護成本**：Android 14 / 15 持續變動 `SurfaceControl` / `DisplayControl` 等 Hidden API 簽名，需以 Java Reflection 做版本適配。
+  * **Google Maps 單實例特性**：若在手機主螢幕再次開啟 Google Maps，系統會將地圖實例從虛擬螢幕拉回主螢幕。
+
+#### 2-3. 「切 App / 關螢幕」能力與替代作法總覽
+
+| 實作方式 | 切換其他 App | 關閉手機螢幕 | 適用情境與限制 |
+| :--- | :---: | :---: | :--- |
+| **標準 `MediaProjection`**（方案 2-1） | ❌ 畫面會跟著切 | ❌ 黑屏 / 停格 | 開發最簡單，適合搭配車上閒置備用機。 |
+| **Shizuku 獨立虛擬螢幕**（方案 2-2） | ✅ 可以 | ⚠️ 可「偽息屏」 | 體驗最接近 Android Auto，免 Root，但開發與 ROM 適配門檻高。 |
+| **自寫離屏繪圖 App**（MapLibre / OSM） | ✅ 可以 | ✅ 可以 | 背景 Service 直接離屏渲染地圖轉 JPEG，完全不受螢幕狀態影響，但無 Google Maps 即時路況。 |
+| **Turn-by-Turn 通知轉發**（方案 1） | ✅ 可以 | ✅ 可以 | 最穩定省電，適合主力手機日常通勤使用。 |
 
 ### 方案 3：原生 Android Auto（不建議）
 * **關鍵硬體限制**：ESP32-P4 內建的是 **H.264 硬體編碼器（Encoder）**，**沒有 H.264 硬體解碼器（Decoder）**。Android Auto 輸出為 H.264 視訊流，靠 ESP32-P4 純軟體解碼 1024×600 會有嚴重掉幀與卡頓。
