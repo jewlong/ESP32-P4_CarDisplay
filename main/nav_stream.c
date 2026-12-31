@@ -425,6 +425,10 @@ static void run_http_mjpeg_session(int sock, uint32_t gw_ip_be)
         if (line[0] == '\0') {
             break;
         }
+        if (strncasecmp(line, "Transfer-Encoding:", 18) == 0 &&
+            strstr(line + 18, "chunked") != NULL) {
+            ESP_LOGW(TAG, "HTTP server returned chunked encoding (%s); JPEG framing may fail", line);
+        }
     }
 
     ESP_LOGI(TAG, "HTTP MJPEG stream ACTIVE (" IPSTR ":%d%s)",

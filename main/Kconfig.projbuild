@@ -53,7 +53,9 @@ menu "A-Pillar Navigation Mirroring"
     config NAV_HTTP_PATH
         string "Phase 1 HTTP MJPEG Path"
         depends on NAV_MIRROR_ENABLE && NAV_PROTO_HTTP_MJPEG
-        default "/stream.mjpeg"
+        default "/mjpeg"
+        help
+            Default "/mjpeg" matches dkrivoruchko/ScreenStream (HTTP MJPEG mode).
 
     config NAV_BIN_TCP_PORT
         int "Phase 2 Binary TCP Video Port"
