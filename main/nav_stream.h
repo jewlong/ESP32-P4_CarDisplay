@@ -36,6 +36,7 @@ esp_err_t nav_stream_init(void);
  */
 void nav_stream_set_active(bool active);
 bool nav_stream_is_active(void);
+bool nav_stream_is_tcp_connected(void);
 
 /**
  * @brief Non-blocking acquire of the latest complete Baseline JPEG frame for Core 1 HW decode.

@@ -30,7 +30,7 @@ static const char *TAG = "nav_stream";
 #define NAV_STREAM_MAX_FRAME_BYTES  (256U * 1024U)
 #define NAV_STREAM_TASK_CORE        0
 #define NAV_STREAM_TASK_PRIO        4
-#define NAV_STREAM_TASK_STACK       6144
+#define NAV_STREAM_TASK_STACK       8192
 #define NAV_STREAM_CONNECT_TMO_MS   600
 #define NAV_STREAM_RECV_TMO_MS      250
 #define NAV_STREAM_RETRY_MS         500
@@ -185,6 +185,16 @@ static int connect_tcp_nonblocking(uint32_t gw_ip_be, uint16_t port)
     int nodelay = 1;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
+    /* Enable TCP keepalive so half-open Wi-Fi drops are detected during static screens */
+    int keepalive = 1;
+    int keepidle = 5;
+    int keepintvl = 2;
+    int keepcnt = 3;
+    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &keepintvl, sizeof(keepintvl));
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
+
     return sock;
 }
 
@@ -213,15 +223,34 @@ static bool recv_exact(int sock, uint8_t *dst, size_t len)
 #endif
 
 #if CONFIG_NAV_PROTO_HTTP_MJPEG
-/* Small buffered reader for Phase 1 HTTP/1.0 multipart MJPEG parsing */
+/* Small buffered reader for Phase 1 HTTP multipart MJPEG parsing (supports chunked TE) */
 typedef struct {
     int sock;
     uint8_t buf[4096];
     size_t pos;
     size_t len;
+    bool chunked;
+    size_t chunk_rem;
+    bool chunk_need_crlf;
 } http_reader_t;
 
-static int http_read_byte(http_reader_t *r)
+static http_reader_t s_http_reader;
+
+static bool str_contains_ci(const char *haystack, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (nlen == 0) {
+        return true;
+    }
+    for (const char *p = haystack; *p != '\0'; p++) {
+        if (strncasecmp(p, needle, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int http_read_raw_byte(http_reader_t *r)
 {
     while (r->pos >= r->len) {
         if (!atomic_load(&s_active) || !nav_wifi_is_connected()) {
@@ -243,7 +272,7 @@ static int http_read_byte(http_reader_t *r)
     return (int)r->buf[r->pos++];
 }
 
-static bool http_read_exact(http_reader_t *r, uint8_t *dst, size_t count)
+static bool http_read_raw_exact(http_reader_t *r, uint8_t *dst, size_t count)
 {
     size_t done = 0;
     while (done < count) {
@@ -272,6 +301,90 @@ static bool http_read_exact(http_reader_t *r, uint8_t *dst, size_t count)
                 return false;
             }
         }
+    }
+    return true;
+}
+
+static bool http_chunk_refill(http_reader_t *r)
+{
+    if (r->chunk_need_crlf) {
+        int c = http_read_raw_byte(r);
+        if (c < 0) {
+            return false;
+        }
+        if (c == '\r') {
+            c = http_read_raw_byte(r);
+            if (c < 0) {
+                return false;
+            }
+        }
+        if (c != '\n') {
+            return false;
+        }
+        r->chunk_need_crlf = false;
+    }
+
+    char sz_line[32];
+    size_t i = 0;
+    while (1) {
+        int c = http_read_raw_byte(r);
+        if (c < 0) {
+            return false;
+        }
+        if (c == '\n') {
+            if (i > 0 && sz_line[i - 1] == '\r') {
+                i--;
+            }
+            sz_line[i] = '\0';
+            break;
+        }
+        if (i + 1U < sizeof(sz_line)) {
+            sz_line[i++] = (char)c;
+        }
+    }
+
+    char *endptr = NULL;
+    unsigned long chunk_sz = strtoul(sz_line, &endptr, 16);
+    if (endptr == sz_line || chunk_sz == 0) {
+        return false; /* 0-length terminator or malformed chunk header */
+    }
+    r->chunk_rem = (size_t)chunk_sz;
+    r->chunk_need_crlf = true;
+    return true;
+}
+
+static int http_read_byte(http_reader_t *r)
+{
+    if (!r->chunked) {
+        return http_read_raw_byte(r);
+    }
+    if (r->chunk_rem == 0 && !http_chunk_refill(r)) {
+        return -1;
+    }
+    int c = http_read_raw_byte(r);
+    if (c < 0) {
+        return -1;
+    }
+    r->chunk_rem--;
+    return c;
+}
+
+static bool http_read_exact(http_reader_t *r, uint8_t *dst, size_t count)
+{
+    if (!r->chunked) {
+        return http_read_raw_exact(r, dst, count);
+    }
+    size_t done = 0;
+    while (done < count) {
+        if (r->chunk_rem == 0 && !http_chunk_refill(r)) {
+            return false;
+        }
+        size_t take = (r->chunk_rem < (count - done)) ? r->chunk_rem : (count - done);
+        if (!http_read_raw_exact(r, dst ? (dst + done) : NULL, take)) {
+            return false;
+        }
+        r->chunk_rem -= take;
+        done += take;
     }
     return true;
 }
@@ -410,36 +523,44 @@ static void run_http_mjpeg_session(int sock, uint32_t gw_ip_be)
         return;
     }
 
-    http_reader_t reader = {.sock = sock, .pos = 0, .len = 0};
+    s_http_reader.sock = sock;
+    s_http_reader.pos = 0;
+    s_http_reader.len = 0;
+    s_http_reader.chunked = false;
+    s_http_reader.chunk_rem = 0;
+    s_http_reader.chunk_need_crlf = false;
+    http_reader_t *reader = &s_http_reader;
     char line[160];
+    bool is_chunked = false;
 
     /* Read HTTP response status + top-level headers until empty line */
-    if (!http_read_line(&reader, line, sizeof(line))) {
+    if (!http_read_line(reader, line, sizeof(line))) {
         return;
     }
     if (strstr(line, "200") == NULL) {
         ESP_LOGW(TAG, "HTTP MJPEG unexpected status: %s", line);
         return;
     }
-    while (http_read_line(&reader, line, sizeof(line))) {
+    while (http_read_line(reader, line, sizeof(line))) {
         if (line[0] == '\0') {
             break;
         }
         if (strncasecmp(line, "Transfer-Encoding:", 18) == 0 &&
-            strstr(line + 18, "chunked") != NULL) {
-            ESP_LOGW(TAG, "HTTP server returned chunked encoding (%s); JPEG framing may fail", line);
+            str_contains_ci(line + 18, "chunked")) {
+            is_chunked = true;
         }
     }
+    reader->chunked = is_chunked;
 
-    ESP_LOGI(TAG, "HTTP MJPEG stream ACTIVE (" IPSTR ":%d%s)",
-             IP2STR(&gw), CONFIG_NAV_HTTP_PORT, CONFIG_NAV_HTTP_PATH);
+    ESP_LOGI(TAG, "HTTP MJPEG stream ACTIVE (" IPSTR ":%d%s, chunked=%d)",
+             IP2STR(&gw), CONFIG_NAV_HTTP_PORT, CONFIG_NAV_HTTP_PATH, (int)is_chunked);
 
     uint32_t seq = 0;
     while (atomic_load(&s_active) && nav_wifi_is_connected()) {
         /* Scan multipart part headers until blank line; capture Content-Length if present */
         int content_len = -1;
         bool saw_boundary_or_hdr = false;
-        while (http_read_line(&reader, line, sizeof(line))) {
+        while (http_read_line(reader, line, sizeof(line))) {
             if (line[0] == '\0') {
                 if (saw_boundary_or_hdr) {
                     break;
@@ -464,7 +585,7 @@ static void run_http_mjpeg_session(int sock, uint32_t gw_ip_be)
 
         if (content_len > 0) {
             if ((size_t)content_len <= cap) {
-                if (!http_read_exact(&reader, dst, (size_t)content_len)) {
+                if (!http_read_exact(reader, dst, (size_t)content_len)) {
                     break;
                 }
                 if (content_len >= 4 && dst[0] == 0xFF && dst[1] == 0xD8) {
@@ -473,13 +594,13 @@ static void run_http_mjpeg_session(int sock, uint32_t gw_ip_be)
             } else {
                 ESP_LOGW(TAG, "Dropping oversized HTTP JPEG (%d > %u bytes)",
                          content_len, (unsigned)cap);
-                if (!http_read_exact(&reader, NULL, (size_t)content_len)) {
+                if (!http_read_exact(reader, NULL, (size_t)content_len)) {
                     break;
                 }
             }
         } else {
             size_t flen = 0;
-            if (!http_read_jpeg_by_markers(&reader, dst, cap, &flen)) {
+            if (!http_read_jpeg_by_markers(reader, dst, cap, &flen)) {
                 break;
             }
             if (flen >= 4) {
@@ -628,6 +749,11 @@ void nav_stream_set_active(bool active)
 bool nav_stream_is_active(void)
 {
     return atomic_load(&s_active);
+}
+
+bool nav_stream_is_tcp_connected(void)
+{
+    return atomic_load(&s_tcp_connected);
 }
 
 bool nav_stream_acquire_latest(nav_jpeg_frame_t *out)

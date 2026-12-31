@@ -534,12 +534,21 @@ static void build_ppa_srm_nav_viewport(ppa_srm_oper_config_t *srm,
     } else {
         float sx = (float)BSP_LCD_H_RES / (float)bw;
         float sy = (float)BSP_LCD_V_RES / (float)bh;
-        scale = floorf(fminf(sx, sy) * 16.0f) / 16.0f;
+        /* Ceil to 1/16 PPA step so landscape frames fill the 1024px width cleanly (<6% edge trim) */
+        scale = ceilf(fminf(sx, sy) * 16.0f) / 16.0f;
         if (scale < (1.0f / 16.0f)) {
             scale = 1.0f / 16.0f;
         }
         if (scale > 15.9375f) {
             scale = 15.9375f;
+        }
+        uint32_t max_bw = (uint32_t)floorf((float)BSP_LCD_H_RES / scale) & ~1U;
+        uint32_t max_bh = (uint32_t)floorf((float)BSP_LCD_V_RES / scale) & ~1U;
+        if (max_bw >= 2U && bw > max_bw) {
+            bw = max_bw;
+        }
+        if (max_bh >= 2U && bh > max_bh) {
+            bh = max_bh;
         }
         while (bw > 2U && (uint32_t)((float)bw * scale) > BSP_LCD_H_RES) {
             bw -= 2U;
@@ -548,6 +557,9 @@ static void build_ppa_srm_nav_viewport(ppa_srm_oper_config_t *srm,
             bh -= 2U;
         }
     }
+
+    uint32_t bx = (active_w > bw) ? (((active_w - bw) / 2U) & ~1U) : 0U;
+    uint32_t by = (active_h > bh) ? (((active_h - bh) / 2U) & ~1U) : 0U;
 
     uint32_t out_w = (uint32_t)((float)bw * scale);
     uint32_t out_h = (uint32_t)((float)bh * scale);
@@ -563,8 +575,8 @@ static void build_ppa_srm_nav_viewport(ppa_srm_oper_config_t *srm,
     srm->in.pic_h = padded_h;
     srm->in.block_w = bw;
     srm->in.block_h = bh;
-    srm->in.block_offset_x = 0;
-    srm->in.block_offset_y = 0;
+    srm->in.block_offset_x = bx;
+    srm->in.block_offset_y = by;
     srm->in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
 
     srm->out.buffer = dst_fb;
@@ -769,6 +781,7 @@ static void video_compositor_task(void *arg)
 #if CONFIG_NAV_MIRROR_ENABLE
     uint32_t last_nav_w = 0;
     uint32_t last_nav_h = 0;
+    int64_t last_nav_err_log_us = 0;
 #endif
 
     while (1) {
@@ -907,8 +920,8 @@ static void video_compositor_task(void *arg)
                     jpeg_decode_picture_info_t info = {0};
                     esp_err_t ierr = jpeg_decoder_get_info(nav_frame.data, (uint32_t)nav_frame.len, &info);
                     if (ierr == ESP_OK &&
-                        info.width >= 16U && info.width <= 1920U &&
-                        info.height >= 16U && info.height <= 1088U) {
+                        info.width >= 16U && info.width <= 2560U &&
+                        info.height >= 16U && info.height <= 2560U) {
                         uint32_t align_x = 16U;
                         uint32_t align_y = 16U;
                         if (info.sample_method == JPEG_DOWN_SAMPLING_YUV422) {
@@ -923,6 +936,10 @@ static void video_compositor_task(void *arg)
                         uint32_t padded_h = (info.height + align_y - 1U) & ~(align_y - 1U);
 
                         if (info.width != last_nav_w || info.height != last_nav_h) {
+                            ESP_LOGI(TAG, "Nav JPEG resolution: %ux%u (padded %ux%u, sample=%d)",
+                                     (unsigned)info.width, (unsigned)info.height,
+                                     (unsigned)padded_w, (unsigned)padded_h,
+                                     (int)info.sample_method);
                             bsp_display_fill_solid_rgb565(s_cfg.display, RGB565_BLACK);
                             bsp_display_fill_solid_rgb565(s_cfg.display, RGB565_BLACK);
                             back_fb = bsp_display_get_back_fb(s_cfg.display);
@@ -961,6 +978,13 @@ static void video_compositor_task(void *arg)
                                 }
                             } else {
                                 jpeg_err_cnt++;
+                                if (t1 - last_nav_err_log_us >= 2000000LL) {
+                                    last_nav_err_log_us = t1;
+                                    ESP_LOGW(TAG, "Nav HW JPEG decode failed: %s (%ux%u, len=%u)",
+                                             esp_err_to_name(jerr),
+                                             (unsigned)info.width, (unsigned)info.height,
+                                             (unsigned)nav_frame.len);
+                                }
                             }
                         } else {
                             jpeg_err_cnt++;
@@ -968,24 +992,45 @@ static void video_compositor_task(void *arg)
                         xSemaphoreGive(s_uvc_stream_mutex);
                     } else {
                         jpeg_err_cnt++;
+                        int64_t now_us = esp_timer_get_time();
+                        if (now_us - last_nav_err_log_us >= 2000000LL) {
+                            last_nav_err_log_us = now_us;
+                            ESP_LOGW(TAG, "Nav JPEG header rejected: ierr=%s %ux%u len=%u head=%02X %02X %02X %02X",
+                                     esp_err_to_name(ierr),
+                                     (unsigned)info.width, (unsigned)info.height,
+                                     (unsigned)nav_frame.len,
+                                     nav_frame.len > 0 ? nav_frame.data[0] : 0,
+                                     nav_frame.len > 1 ? nav_frame.data[1] : 0,
+                                     nav_frame.len > 2 ? nav_frame.data[2] : 0,
+                                     nav_frame.len > 3 ? nav_frame.data[3] : 0);
+                        }
                     }
                     nav_stream_release_latest(&nav_frame);
                 } else {
-                    /* Check initial-connect grace period vs post-frame 3s signal-loss watchdog */
+                    /*
+                     * Check initial-connect grace period vs post-frame signal-loss watchdog.
+                     * While TCP is alive after receiving at least one frame, static screens
+                     * (e.g. ScreenStream pausing frame pushes when UI is idle) do NOT time out;
+                     * TCP keepalive detects silent Wi-Fi drops, after which the 3s countdown runs.
+                     */
                     int64_t now_us = esp_timer_get_time();
                     bool got_any = atomic_load(&s_nav_received_any);
-                    int64_t ref_us = got_any ? atomic_load(&s_nav_last_frame_ts_us)
-                                             : atomic_load(&s_nav_enter_ts_us);
-                    int64_t limit_us = got_any
-                                           ? ((int64_t)CONFIG_NAV_SIGNAL_LOSS_TIMEOUT_MS * 1000LL)
-                                           : ((int64_t)CONFIG_NAV_INITIAL_CONNECT_GRACE_MS * 1000LL);
-                    if (ref_us > 0 && (now_us - ref_us) >= limit_us) {
-                        ESP_LOGW(TAG, "Navigation signal timeout (%s, %lld ms); returning to camera",
-                                 got_any ? "stream lost" : "initial connect",
-                                 (long long)((now_us - ref_us) / 1000LL));
-                        draw_nav_signal_lost_banner(s_cfg.display);
-                        vTaskDelay(pdMS_TO_TICKS(800));
-                        video_pipeline_set_nav_mode(false);
+                    if (got_any && nav_stream_is_tcp_connected()) {
+                        atomic_store(&s_nav_last_frame_ts_us, now_us);
+                    } else {
+                        int64_t ref_us = got_any ? atomic_load(&s_nav_last_frame_ts_us)
+                                                 : atomic_load(&s_nav_enter_ts_us);
+                        int64_t limit_us = got_any
+                                               ? ((int64_t)CONFIG_NAV_SIGNAL_LOSS_TIMEOUT_MS * 1000LL)
+                                               : ((int64_t)CONFIG_NAV_INITIAL_CONNECT_GRACE_MS * 1000LL);
+                        if (ref_us > 0 && (now_us - ref_us) >= limit_us) {
+                            ESP_LOGW(TAG, "Navigation signal timeout (%s, %lld ms); returning to camera",
+                                     got_any ? "stream lost" : "initial connect",
+                                     (long long)((now_us - ref_us) / 1000LL));
+                            draw_nav_signal_lost_banner(s_cfg.display);
+                            vTaskDelay(pdMS_TO_TICKS(800));
+                            video_pipeline_set_nav_mode(false);
+                        }
                     }
                 }
             }
