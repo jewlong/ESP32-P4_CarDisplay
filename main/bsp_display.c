@@ -283,6 +283,146 @@ esp_err_t bsp_display_fill_solid_rgb565(bsp_display_t *disp, uint16_t rgb565)
     return bsp_display_present(disp, true);
 }
 
+static const uint8_t *get_glyph_5x7(char c)
+{
+    static const uint8_t k_space[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t k_colon[7] = {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00};
+    static const uint8_t k_dash[7]  = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
+    static const uint8_t k_digits[10][7] = {
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, /* 0 */
+        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, /* 1 */
+        {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}, /* 2 */
+        {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E}, /* 3 */
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, /* 4 */
+        {0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x1E}, /* 5 */
+        {0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E}, /* 6 */
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, /* 7 */
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, /* 8 */
+        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E}, /* 9 */
+    };
+    static const uint8_t k_alpha[26][7] = {
+        {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, /* A */
+        {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}, /* B */
+        {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}, /* C */
+        {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C}, /* D */
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, /* E */
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}, /* F */
+        {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E}, /* G */
+        {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, /* H */
+        {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, /* I */
+        {0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C}, /* J */
+        {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}, /* K */
+        {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}, /* L */
+        {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11}, /* M */
+        {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, /* N */
+        {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, /* O */
+        {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}, /* P */
+        {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}, /* Q */
+        {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, /* R */
+        {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}, /* S */
+        {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, /* T */
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, /* U */
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}, /* V */
+        {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}, /* W */
+        {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, /* X */
+        {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}, /* Y */
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}, /* Z */
+    };
+
+    if (c >= 'a' && c <= 'z') {
+        c = (char)(c - 'a' + 'A');
+    }
+    if (c >= 'A' && c <= 'Z') {
+        return k_alpha[c - 'A'];
+    }
+    if (c >= '0' && c <= '9') {
+        return k_digits[c - '0'];
+    }
+    if (c == ':') {
+        return k_colon;
+    }
+    if (c == '-') {
+        return k_dash;
+    }
+    return k_space;
+}
+
+esp_err_t bsp_display_draw_banner_text(bsp_display_t *disp,
+                                       const char *text,
+                                       uint16_t bg_rgb565,
+                                       uint16_t fg_rgb565,
+                                       uint16_t border_rgb565)
+{
+    ESP_RETURN_ON_FALSE(disp && disp->panel && text, ESP_ERR_INVALID_ARG, TAG, "invalid arg");
+
+    uint16_t *fb = (uint16_t *)bsp_display_get_back_fb(disp);
+    ESP_RETURN_ON_FALSE(fb != NULL, ESP_ERR_INVALID_STATE, TAG, "back_fb is NULL");
+
+    memset(fb, 0, BSP_LCD_FB_SIZE_BYTES);
+
+    const uint32_t scale = 5U;
+    const uint32_t char_w = 5U * scale;
+    const uint32_t char_h = 7U * scale;
+    const uint32_t char_gap = scale;
+    const uint32_t stride = char_w + char_gap;
+
+    size_t len = strlen(text);
+    const size_t max_chars = (BSP_LCD_H_RES - 80U) / stride;
+    if (len > max_chars) {
+        len = max_chars;
+    }
+
+    const uint32_t text_w = (len > 0) ? ((uint32_t)len * stride - char_gap) : 0U;
+    const uint32_t pad_x = 40U;
+    const uint32_t pad_y = 32U;
+    uint32_t bw = text_w + pad_x * 2U;
+    if (bw < 440U) {
+        bw = 440U;
+    }
+    if (bw > BSP_LCD_H_RES - 32U) {
+        bw = BSP_LCD_H_RES - 32U;
+    }
+    const uint32_t bh = char_h + pad_y * 2U;
+    const uint32_t x0 = (BSP_LCD_H_RES - bw) / 2U;
+    const uint32_t y0 = (BSP_LCD_V_RES - bh) / 2U;
+    const uint32_t border = 5U;
+
+    for (uint32_t y = y0; y < y0 + bh; y++) {
+        uint16_t *row = fb + y * BSP_LCD_H_RES;
+        bool y_edge = (y < y0 + border) || (y >= y0 + bh - border);
+        for (uint32_t x = x0; x < x0 + bw; x++) {
+            bool x_edge = (x < x0 + border) || (x >= x0 + bw - border);
+            row[x] = (y_edge || x_edge) ? border_rgb565 : bg_rgb565;
+        }
+    }
+
+    const uint32_t tx0 = x0 + (bw - text_w) / 2U;
+    const uint32_t ty0 = y0 + (bh - char_h) / 2U;
+
+    for (size_t i = 0; i < len; i++) {
+        const uint8_t *glyph = get_glyph_5x7(text[i]);
+        const uint32_t cx = tx0 + (uint32_t)i * stride;
+        for (uint32_t r = 0; r < 7U; r++) {
+            uint8_t bits = glyph[r];
+            for (uint32_t c = 0; c < 5U; c++) {
+                if ((bits & (1U << (4U - c))) == 0U) {
+                    continue;
+                }
+                const uint32_t px0 = cx + c * scale;
+                const uint32_t py0 = ty0 + r * scale;
+                for (uint32_t dy = 0; dy < scale; dy++) {
+                    uint16_t *row = fb + (py0 + dy) * BSP_LCD_H_RES;
+                    for (uint32_t dx = 0; dx < scale; dx++) {
+                        row[px0 + dx] = fg_rgb565;
+                    }
+                }
+            }
+        }
+    }
+
+    return bsp_display_present(disp, true);
+}
+
 esp_err_t bsp_i2c_init(void)
 {
     if (s_touch_i2c_bus != NULL) {

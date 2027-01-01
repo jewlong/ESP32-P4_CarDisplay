@@ -24,6 +24,17 @@ menu "A-Pillar Navigation Mirroring"
         help
             WPA2/WPA3 passphrase for the smartphone Mobile Hotspot.
 
+    config NAV_WIFI_MAX_TX_POWER_QDBM
+        int "Wi-Fi Max TX Power (0.25 dBm units; 52 = 13 dBm, 80 = 20 dBm)"
+        depends on NAV_MIRROR_ENABLE
+        range 8 80
+        default 52
+        help
+            Limit ESP32-C6 maximum Wi-Fi TX power (in 0.25 dBm steps) to reduce
+            RF burst current spikes on automotive 5V rails. Inside a car cabin
+            (0.5-2 m from phone hotspot), 44-56 (11-14 dBm) maintains strong RSSI
+            while significantly reducing brownout risk.
+
     choice NAV_STREAM_PROTOCOL
         prompt "Navigation MJPEG Stream Protocol"
         depends on NAV_MIRROR_ENABLE

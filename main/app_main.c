@@ -4,6 +4,10 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_psram.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs_flash.h"
 #include "sd_recorder.h"
 #include "sdkconfig.h"
@@ -34,8 +38,65 @@ static const char *TAG = "apillar_main";
 #define CONFIG_INITIAL_VIEW_MODE    VIDEO_VIEW_SIDE_BY_SIDE
 
 #define RGB565_BLACK                0x0000
+#define RGB565_WHITE                0xFFFF
+#define RGB565_YELLOW               0xFFE0
+#define RGB565_ORANGE               0xFD20
+#define RGB565_RED                  0xF800
+#define RGB565_PURPLE               0xA01F
+#define RGB565_CYAN                 0x07FF
+#define RGB565_DARK_BLUE            0x18E5
+#define RGB565_LIGHT_GRAY           0xCE79
+#define RGB565_SLATE_BORDER         0x4A69
+
+#define ABNORMAL_RST_BANNER_MIN_MS  2500
+
+typedef struct {
+    const char *label;
+    uint16_t bg;
+    uint16_t fg;
+    uint16_t border;
+    bool abnormal;
+} reset_banner_info_t;
 
 static bsp_display_t s_display;
+
+static reset_banner_info_t describe_reset_reason(esp_reset_reason_t reason)
+{
+    switch (reason) {
+    case ESP_RST_POWERON:
+        return (reset_banner_info_t){"BOOT: POWERON", RGB565_DARK_BLUE, RGB565_LIGHT_GRAY, RGB565_SLATE_BORDER, false};
+    case ESP_RST_EXT:
+        return (reset_banner_info_t){"BOOT: EXT", RGB565_DARK_BLUE, RGB565_LIGHT_GRAY, RGB565_SLATE_BORDER, false};
+    case ESP_RST_SW:
+        return (reset_banner_info_t){"BOOT: SW", RGB565_DARK_BLUE, RGB565_LIGHT_GRAY, RGB565_SLATE_BORDER, false};
+    case ESP_RST_USB:
+        return (reset_banner_info_t){"BOOT: USB", RGB565_DARK_BLUE, RGB565_LIGHT_GRAY, RGB565_SLATE_BORDER, false};
+    case ESP_RST_JTAG:
+        return (reset_banner_info_t){"BOOT: JTAG", RGB565_DARK_BLUE, RGB565_LIGHT_GRAY, RGB565_SLATE_BORDER, false};
+    case ESP_RST_BROWNOUT:
+        return (reset_banner_info_t){"RST: BROWNOUT", RGB565_YELLOW, RGB565_BLACK, RGB565_WHITE, true};
+    case ESP_RST_PWR_GLITCH:
+        return (reset_banner_info_t){"RST: PWR GLITCH", RGB565_ORANGE, RGB565_BLACK, RGB565_WHITE, true};
+    case ESP_RST_PANIC:
+        return (reset_banner_info_t){"RST: PANIC", RGB565_RED, RGB565_WHITE, RGB565_WHITE, true};
+    case ESP_RST_INT_WDT:
+        return (reset_banner_info_t){"RST: INT WDT", RGB565_PURPLE, RGB565_WHITE, RGB565_WHITE, true};
+    case ESP_RST_TASK_WDT:
+        return (reset_banner_info_t){"RST: TASK WDT", RGB565_PURPLE, RGB565_WHITE, RGB565_WHITE, true};
+    case ESP_RST_WDT:
+        return (reset_banner_info_t){"RST: WDT", RGB565_PURPLE, RGB565_WHITE, RGB565_WHITE, true};
+    case ESP_RST_CPU_LOCKUP:
+        return (reset_banner_info_t){"RST: CPU LOCKUP", RGB565_RED, RGB565_WHITE, RGB565_WHITE, true};
+    case ESP_RST_SDIO:
+        return (reset_banner_info_t){"RST: SDIO", RGB565_CYAN, RGB565_BLACK, RGB565_WHITE, true};
+    case ESP_RST_EFUSE:
+        return (reset_banner_info_t){"RST: EFUSE", RGB565_CYAN, RGB565_BLACK, RGB565_WHITE, true};
+    case ESP_RST_DEEPSLEEP:
+        return (reset_banner_info_t){"RST: DEEPSLEEP", RGB565_CYAN, RGB565_BLACK, RGB565_WHITE, true};
+    default:
+        return (reset_banner_info_t){"RST: UNKNOWN", RGB565_CYAN, RGB565_BLACK, RGB565_WHITE, true};
+    }
+}
 
 static void init_nvs_safe(void)
 {
@@ -54,7 +115,15 @@ void app_main(void)
     esp_chip_info_t chip_info;
     esp_chip_info(&chip_info);
 
+    const esp_reset_reason_t rst_reason = esp_reset_reason();
+    const reset_banner_info_t rst_banner = describe_reset_reason(rst_reason);
+
     ESP_LOGI(TAG, "=== apillar_p4_uvc M5 + Phase 1 Wi-Fi MJPEG Nav ===");
+    if (rst_banner.abnormal) {
+        ESP_LOGW(TAG, "Last reset reason: %s (code=%d)", rst_banner.label, (int)rst_reason);
+    } else {
+        ESP_LOGI(TAG, "Last reset reason: %s (code=%d)", rst_banner.label, (int)rst_reason);
+    }
     ESP_LOGI(TAG, "ESP32-P4 rev v%d.%d, cores=%d, PSRAM=%u MB (free %u bytes), internal=%u bytes",
              chip_info.revision / 100, chip_info.revision % 100, chip_info.cores,
              (unsigned)(esp_psram_get_size() / (1024U * 1024U)),
@@ -64,11 +133,13 @@ void app_main(void)
     /* 0. Initialize NVS (with erase-and-reinit recovery for custom partition table transition) */
     init_nvs_safe();
 
-    /* 1. Initialize 1024x600 MIPI-DSI panel (clear both framebuffers to black) */
+    /* 1. Initialize 1024x600 MIPI-DSI panel and show boot/reset-reason indicator */
     ESP_ERROR_CHECK(bsp_display_init(&s_display));
     ESP_ERROR_CHECK(bsp_display_fill_solid_rgb565(&s_display, RGB565_BLACK));
-    ESP_ERROR_CHECK(bsp_display_fill_solid_rgb565(&s_display, RGB565_BLACK));
+    ESP_ERROR_CHECK(bsp_display_draw_banner_text(&s_display, rst_banner.label,
+                                                 rst_banner.bg, rst_banner.fg, rst_banner.border));
     ESP_ERROR_CHECK(bsp_display_set_backlight(CONFIG_LIVE_BACKLIGHT_PCT));
+    const int64_t banner_shown_us = esp_timer_get_time();
 
     /* 2. Start dual-camera SD card auto loop recorder (synchronous one-shot Slot 0 boot mount) */
     if (sd_recorder_start() != ESP_OK) {
@@ -95,6 +166,14 @@ void app_main(void)
 #else
     video_pipeline_set_nav_available(false);
 #endif
+
+    /* Hold abnormal reset banner long enough to read in-car (normal boot adds 0 ms delay) */
+    if (rst_banner.abnormal) {
+        int64_t elapsed_ms = (esp_timer_get_time() - banner_shown_us) / 1000LL;
+        if (elapsed_ms < ABNORMAL_RST_BANNER_MIN_MS) {
+            vTaskDelay(pdMS_TO_TICKS((uint32_t)(ABNORMAL_RST_BANNER_MIN_MS - elapsed_ms)));
+        }
+    }
 
     /* 4. Start dual-camera (USB UVC + MIPI-CSI front) + HW JPEG/PPA SRM compositor pipeline */
     const video_pipeline_config_t pipe_cfg = {

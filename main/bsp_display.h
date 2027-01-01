@@ -80,6 +80,16 @@ esp_err_t bsp_display_present(bsp_display_t *disp, bool cpu_wrote_buffer);
 esp_err_t bsp_display_fill_solid_rgb565(bsp_display_t *disp, uint16_t rgb565);
 
 /**
+ * @brief Draw a centered color-coded banner with large 5x7-scaled uppercase ASCII text
+ *        on a black background and present it immediately (for boot/diagnostic indicators).
+ */
+esp_err_t bsp_display_draw_banner_text(bsp_display_t *disp,
+                                       const char *text,
+                                       uint16_t bg_rgb565,
+                                       uint16_t fg_rgb565,
+                                       uint16_t border_rgb565);
+
+/**
  * @brief Initialize shared board I2C0 master bus (SDA=GPIO7, SCL=GPIO8) if not already initialized,
  *        and log detected I2C device addresses for diagnostics (GT911 touch, MIPI-CSI camera, codec).
  */

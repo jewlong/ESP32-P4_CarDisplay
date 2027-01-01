@@ -202,6 +202,25 @@ esp_err_t nav_wifi_start(void)
         ESP_LOGW(TAG, "esp_wifi_set_ps(WIFI_PS_NONE) returned %s", esp_err_to_name(err));
     }
 
+    /* Limit ESP32-C6 max TX power to curb RF burst current spikes on automotive 5V rails */
+    err = esp_wifi_set_max_tx_power((int8_t)CONFIG_NAV_WIFI_MAX_TX_POWER_QDBM);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_set_max_tx_power(%d) returned %s",
+                 CONFIG_NAV_WIFI_MAX_TX_POWER_QDBM, esp_err_to_name(err));
+    } else {
+        int8_t actual_qdbm = 0;
+        if (esp_wifi_get_max_tx_power(&actual_qdbm) == ESP_OK) {
+            ESP_LOGI(TAG, "Wi-Fi max TX power set: req=%d (%.2f dBm), actual=%d (%.2f dBm)",
+                     CONFIG_NAV_WIFI_MAX_TX_POWER_QDBM,
+                     (float)CONFIG_NAV_WIFI_MAX_TX_POWER_QDBM * 0.25f,
+                     (int)actual_qdbm, (float)actual_qdbm * 0.25f);
+        } else {
+            ESP_LOGI(TAG, "Wi-Fi max TX power set: req=%d (%.2f dBm)",
+                     CONFIG_NAV_WIFI_MAX_TX_POWER_QDBM,
+                     (float)CONFIG_NAV_WIFI_MAX_TX_POWER_QDBM * 0.25f);
+        }
+    }
+
     return ESP_OK;
 }
 
